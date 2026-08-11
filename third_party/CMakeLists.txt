@@ -3,6 +3,8 @@ find_package(Vulkan REQUIRED)
 add_subdirectory(vkbootstrap)
 add_subdirectory(vma)
 add_subdirectory(SDL EXCLUDE_FROM_ALL)
+add_subdirectory(fmt EXCLUDE_FROM_ALL)
+add_subdirectory(fastgltf)
 
 add_library(glm INTERFACE)
 target_include_directories(glm INTERFACE glm)
