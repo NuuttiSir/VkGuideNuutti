@@ -1,3 +1,14 @@
 /build
 /bin
 compile_commands.json
+
+# clangd index cache
+.cache/
+
+# editor/OS cruft
+*.swp
+*.swo
+.DS_Store
+
+# local CMake preset overrides (personal, not shared)
+CMakeUserPresets.json
