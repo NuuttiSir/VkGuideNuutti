@@ -28,3 +28,11 @@
       abort();                                                         \
     }                                                                  \
   } while (0)
+
+struct AllocatedImage {
+  VkImage image;
+  VkImageView imageView;
+  VmaAllocation allocation;
+  VkExtent3D imageExtent; // Just means size and depth
+  VkFormat imageFormat;
+};

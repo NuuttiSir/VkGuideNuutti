@@ -3,9 +3,8 @@
 #include <vulkan/vulkan_core.h>
 
 void vkutil::transition_image(VkCommandBuffer commandBuffer, VkImage image, VkImageLayout currentLayout, VkImageLayout newLayout) {
-  VkImageMemoryBarrier2 imageBarrier{
-      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-  };
+  VkImageMemoryBarrier2 imageBarrier = {};
+  imageBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
   imageBarrier.pNext = nullptr;
 
   imageBarrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
@@ -28,4 +27,44 @@ void vkutil::transition_image(VkCommandBuffer commandBuffer, VkImage image, VkIm
   dependencyInfo.pImageMemoryBarriers = &imageBarrier;
 
   vkCmdPipelineBarrier2(commandBuffer, &dependencyInfo);
+}
+
+void vkutil::copy_image_to_image(VkCommandBuffer commandBuffer, VkImage source,
+                                 VkImage destination, VkExtent2D sourceSize,
+                                 VkExtent2D destinationSize) {
+  VkImageBlit2 blitRegion = {};
+  blitRegion.sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2;
+  blitRegion.pNext = nullptr;
+
+  blitRegion.srcOffsets[1].x = sourceSize.width;
+  blitRegion.srcOffsets[1].y = sourceSize.height;
+  blitRegion.srcOffsets[1].z = 1;
+
+  blitRegion.dstOffsets[1].x = destinationSize.width;
+  blitRegion.dstOffsets[1].y = destinationSize.height;
+  blitRegion.dstOffsets[1].z = 1;
+
+  blitRegion.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+  blitRegion.srcSubresource.baseArrayLayer = 0;
+  blitRegion.srcSubresource.layerCount = 1;
+  blitRegion.srcSubresource.mipLevel = 0;
+
+  blitRegion.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+  blitRegion.dstSubresource.baseArrayLayer = 0;
+  blitRegion.dstSubresource.layerCount = 1;
+  blitRegion.dstSubresource.mipLevel = 0;
+
+  VkBlitImageInfo2 blitInfo = {};
+  blitInfo.sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2;
+  blitInfo.pNext = nullptr;
+
+  blitInfo.dstImage = destination;
+  blitInfo.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+  blitInfo.srcImage = source;
+  blitInfo.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+  blitInfo.filter = VK_FILTER_LINEAR;
+  blitInfo.regionCount = 1;
+  blitInfo.pRegions = &blitRegion;
+
+  vkCmdBlitImage2(commandBuffer, &blitInfo);
 }

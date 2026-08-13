@@ -17,6 +17,9 @@
 #include <thread>
 #include <vulkan/vulkan_core.h>
 
+#define VMA_IMPLEMENTATION
+#include "vk_mem_alloc.h"
+
 VulkanEngine *loadedEngine = nullptr;
 
 constexpr bool bUseValidationLayers = true;
@@ -64,7 +67,12 @@ void VulkanEngine::cleanup() {
       vkDestroyFence(_device, _frames[i]._renderFence, nullptr);
       vkDestroySemaphore(_device, _frames[i]._swapchainSemaphore, nullptr);
       vkDestroySemaphore(_device, _frames[i]._renderSemaphore, nullptr);
+
+      _frames[i]._deletionQueue.flush();
     }
+
+    // FLush the global deletion queue
+    _mainDeletionQueue.flush();
 
     destroy_swapchain();
 
@@ -85,6 +93,9 @@ void VulkanEngine::draw() {
   // Wait until the gpu has finished rendering the last frame.
   // Timeout of 1 second
   VK_CHECK(vkWaitForFences(_device, 1, &get_current_frame()._renderFence, true, 1000000000));
+
+  get_current_frame()._deletionQueue.flush();
+
   VK_CHECK(vkResetFences(_device, 1, &get_current_frame()._renderFence));
 
   // Request image from the swapchain
@@ -104,24 +115,26 @@ void VulkanEngine::draw() {
   // that
   VkCommandBufferBeginInfo commandBufferBI = vkinit::command_buffer_begin_info(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
 
-  // Start the command buffer recording
+  _drawExtent.width = _drawImage.imageExtent.width;
+  _drawExtent.height = _drawImage.imageExtent.height;
+
   VK_CHECK(vkBeginCommandBuffer(commandBuffer, &commandBufferBI));
 
-  // Make the swapchain image into writeable mode before rendering
-  vkutil::transition_image(commandBuffer, _swapchainImages[swapchainImageIndex], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+  // transition our main draw image into general layout so we can write into it
+  // we will overwrite it all so we dont care about what was the older layout
+  vkutil::transition_image(commandBuffer, _drawImage.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
 
-  // Make a clear-color from frame number. This will flash with a 120 frame period.
-  VkClearColorValue clearValue;
-  float flash = std::abs(std::sin(_frameNumber / 120.0f));
-  clearValue = {{0.0f, 0.0f, flash, 1.0f}};
+  draw_background(commandBuffer);
 
-  VkImageSubresourceRange clearRange = vkinit::image_subresource_range(VK_IMAGE_ASPECT_COLOR_BIT);
+  // transition the draw image and the swapchain image into their correct transfer layouts
+  vkutil::transition_image(commandBuffer, _drawImage.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+  vkutil::transition_image(commandBuffer, _swapchainImages[swapchainImageIndex], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 
-  // Clear image
-  vkCmdClearColorImage(commandBuffer, _swapchainImages[swapchainImageIndex], VK_IMAGE_LAYOUT_GENERAL, &clearValue, 1, &clearRange);
+  // execute a copy from the draw image into the swapchain
+  vkutil::copy_image_to_image(commandBuffer, _drawImage.image, _swapchainImages[swapchainImageIndex], _drawExtent, _swapchainExtent);
 
-  // Make the swapchain image into presentable mode
-  vkutil::transition_image(commandBuffer, _swapchainImages[swapchainImageIndex], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+  // set swapchain image layout to Present so we can show it on the screen
+  vkutil::transition_image(commandBuffer, _swapchainImages[swapchainImageIndex], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
 
   // finalize the command buffer (we can no longer add commands, but it can now be executed)
   VK_CHECK(vkEndCommandBuffer(commandBuffer));
@@ -159,6 +172,19 @@ void VulkanEngine::draw() {
 
   // Increase number of frames drawn
   _frameNumber++;
+}
+
+void VulkanEngine::draw_background(VkCommandBuffer commandBuffer) {
+
+  // Make a clear-color from frame number. This will flash with a 120 frame period.
+  VkClearColorValue clearValue;
+  float flash = std::abs(std::sin(_frameNumber / 120.0f));
+  clearValue = {{0.0f, 0.0f, flash, 1.0f}};
+
+  VkImageSubresourceRange clearRange = vkinit::image_subresource_range(VK_IMAGE_ASPECT_COLOR_BIT);
+
+  // Clear image
+  vkCmdClearColorImage(commandBuffer, _drawImage.image, VK_IMAGE_LAYOUT_GENERAL, &clearValue, 1, &clearRange);
 }
 
 void VulkanEngine::run() {
@@ -212,16 +238,14 @@ void VulkanEngine::init_vulkan() {
   SDL_Vulkan_CreateSurface(_window, _instance, &_surface);
 
   // Vulkan 1.3 features
-  VkPhysicalDeviceVulkan13Features features13{
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-  };
+  VkPhysicalDeviceVulkan13Features features13 = {};
+  features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
   features13.dynamicRendering = true;
   features13.synchronization2 = true;
 
   // Vulkan 1.2 features
-  VkPhysicalDeviceVulkan12Features features12{
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-  };
+  VkPhysicalDeviceVulkan12Features features12 = {};
+  features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
   features12.bufferDeviceAddress = true;
   features12.descriptorIndexing = true;
 
@@ -248,6 +272,18 @@ void VulkanEngine::init_vulkan() {
   // Use vkbootstrap to get a Graphics queue
   _graphicsQueue = vkbDevice.get_queue(vkb::QueueType::graphics).value();
   _graphicsQueueFamily = vkbDevice.get_queue_index(vkb::QueueType::graphics).value();
+
+  // Initialize the memory allocator
+  VmaAllocatorCreateInfo allocatorCI = {};
+  allocatorCI.physicalDevice = _chosenGPU;
+  allocatorCI.device = _device;
+  allocatorCI.instance = _instance;
+  allocatorCI.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+  vmaCreateAllocator(&allocatorCI, &_allocator);
+
+  _mainDeletionQueue.push_function([&]() {
+    vmaDestroyAllocator(_allocator);
+  });
 }
 void VulkanEngine::init_commands() {
   // Create a command pool for commands submitted to the graphics queue.
@@ -307,6 +343,44 @@ void VulkanEngine::create_swapchain(uint32_t width, uint32_t height) {
 
 void VulkanEngine::init_swapchain() {
   create_swapchain(_windowExtent.width, _windowExtent.height);
+
+  // draw image size will match the window
+  VkExtent3D drawImageExtent = {
+      _windowExtent.width,
+      _windowExtent.height,
+      1,
+  };
+
+  // hardcoding the draw format to 32 bit float
+  _drawImage.imageFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+  _drawImage.imageExtent = drawImageExtent;
+
+  VkImageUsageFlags drawImageUsages{};
+  drawImageUsages |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+  drawImageUsages |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  drawImageUsages |= VK_IMAGE_USAGE_STORAGE_BIT;
+  drawImageUsages |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+
+  VkImageCreateInfo rimgCI = vkinit::image_create_info(_drawImage.imageFormat, drawImageUsages, _drawImage.imageExtent);
+
+  // for the draw image, we want to allocate it from gpu local memory
+  VmaAllocationCreateInfo rimgAI = {};
+  rimgAI.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+  rimgAI.requiredFlags = VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+
+  // Allocate and create image
+  vmaCreateImage(_allocator, &rimgCI, &rimgAI, &_drawImage.image, &_drawImage.allocation, nullptr);
+
+  // build a image-view for the draw image to use for rendering
+  VkImageViewCreateInfo rviewCI = vkinit::imageview_create_info(_drawImage.imageFormat, _drawImage.image, VK_IMAGE_ASPECT_COLOR_BIT);
+
+  VK_CHECK(vkCreateImageView(_device, &rviewCI, nullptr, &_drawImage.imageView));
+
+  // add to deletion queues
+  _mainDeletionQueue.push_function([=] {
+    vkDestroyImageView(_device, _drawImage.imageView, nullptr);
+    vmaDestroyImage(_allocator, _drawImage.image, _drawImage.allocation);
+  });
 }
 
 void VulkanEngine::destroy_swapchain() {
