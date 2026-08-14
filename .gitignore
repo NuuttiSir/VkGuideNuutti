@@ -12,3 +12,6 @@ compile_commands.json
 
 # local CMake preset overrides (personal, not shared)
 CMakeUserPresets.json
+
+# personal learning notes
+/docs/

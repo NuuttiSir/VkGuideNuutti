@@ -264,10 +264,10 @@ void VulkanEngine::run() {
 
       ImGui::SliderInt("Effect Index", &currentBackgroundEffect, 0, backgroundEffects.size() - 1);
 
-      ImGui::InputFloat4("data1", (float *)&selected.data.data1);
-      ImGui::InputFloat4("data2", (float *)&selected.data.data2);
-      ImGui::InputFloat4("data3", (float *)&selected.data.data3);
-      ImGui::InputFloat4("data4", (float *)&selected.data.data4);
+      ImGui::SliderFloat4("data1", (float *)&selected.data.data1, 0.0f, 1.0f);
+      ImGui::SliderFloat4("data2", (float *)&selected.data.data2, 0.0f, 1.0f);
+      ImGui::SliderFloat4("data3", (float *)&selected.data.data3, 0.0f, 1.0f);
+      ImGui::SliderFloat4("data4", (float *)&selected.data.data4, 0.0f, 1.0f);
     }
     ImGui::End();
 
@@ -333,11 +333,12 @@ void VulkanEngine::init_vulkan() {
   _graphicsQueueFamily = vkbDevice.get_queue_index(vkb::QueueType::graphics).value();
 
   // Initialize the memory allocator
-  VmaAllocatorCreateInfo allocatorCI = {};
-  allocatorCI.physicalDevice = _chosenGPU;
-  allocatorCI.device = _device;
-  allocatorCI.instance = _instance;
-  allocatorCI.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+  VmaAllocatorCreateInfo allocatorCI{
+      .flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT,
+      .physicalDevice = _chosenGPU,
+      .device = _device,
+      .instance = _instance,
+  };
   vmaCreateAllocator(&allocatorCI, &_allocator);
 
   _mainDeletionQueue.push_function([&]() {
@@ -571,6 +572,8 @@ void VulkanEngine::init_background_pipelines() {
   VK_CHECK(vkCreateComputePipelines(_device, VK_NULL_HANDLE, 1, &computePipelineCI, nullptr, &gradient.pipeline));
 
   // Change the shader module only to create the sky shader
+  computePipelineCI.stage.module = skyShader;
+
   ComputeEffect sky{
       .name = "sky",
       .layout = _gradientPipelineLayout,
