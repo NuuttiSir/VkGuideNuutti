@@ -4,7 +4,9 @@
 #include <SDL.h>
 #include <SDL_vulkan.h>
 
+#include <fmt/base.h>
 #include <vk_initializers.h>
+#include <vk_pipelines.h>
 #include <vk_types.h>
 
 // Bootstrap library
@@ -51,6 +53,10 @@ void VulkanEngine::init() {
   init_commands();
 
   init_sync_structures();
+
+  init_descriptors();
+
+  init_pipelines();
 
   // everything went fine
   _isInitialized = true;
@@ -176,15 +182,22 @@ void VulkanEngine::draw() {
 
 void VulkanEngine::draw_background(VkCommandBuffer commandBuffer) {
 
-  // Make a clear-color from frame number. This will flash with a 120 frame period.
-  VkClearColorValue clearValue;
-  float flash = std::abs(std::sin(_frameNumber / 120.0f));
-  clearValue = {{0.0f, 0.0f, flash, 1.0f}};
+  // // Make a clear-color from frame number. This will flash with a 120 frame period.
+  // VkClearColorValue clearValue;
+  // float flash = std::abs(std::sin(_frameNumber / 120.0f));
+  // clearValue = {{0.0f, 0.0f, flash, 1.0f}};
+  //
+  // VkImageSubresourceRange clearRange = vkinit::image_subresource_range(VK_IMAGE_ASPECT_COLOR_BIT);
+  //
+  // // Clear image
+  // vkCmdClearColorImage(commandBuffer, _drawImage.image, VK_IMAGE_LAYOUT_GENERAL, &clearValue, 1, &clearRange);
 
-  VkImageSubresourceRange clearRange = vkinit::image_subresource_range(VK_IMAGE_ASPECT_COLOR_BIT);
-
-  // Clear image
-  vkCmdClearColorImage(commandBuffer, _drawImage.image, VK_IMAGE_LAYOUT_GENERAL, &clearValue, 1, &clearRange);
+  // bind the gradient drawing compute pipeline
+  vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, _gradientPipeline);
+  // bind the descriptor set containing the draw image for the compute pipeline
+  vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, _gradientPipelineLayout, 0, 1, &_drawImageDescriptors, 0, nullptr);
+  // execute the compute pipeline dispatch. We are using 16x16 workgroup size so we need to divide by it
+  vkCmdDispatch(commandBuffer, std::ceil(_drawExtent.width / 16.0), std::ceil(_drawExtent.height / 16.0), 1);
 }
 
 void VulkanEngine::run() {
@@ -390,4 +403,89 @@ void VulkanEngine::destroy_swapchain() {
   for (auto i = 0; i < _swapchainImageViews.size(); i++) {
     vkDestroyImageView(_device, _swapchainImageViews[i], nullptr);
   }
+}
+
+void VulkanEngine::init_descriptors() {
+  // Create a descriptor pool that will hold 10 sets with 1 image each
+  std::vector<DescriptorAllocator::PoolSizeRatio> sizes = {
+      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1},
+  };
+
+  globalDescriptorAllocator.init_pool(_device, 10, sizes);
+
+  // Make the descriptor set alyout for our compute draw
+  {
+    DescriptLayoutBuilder builder;
+    builder.add_binding(0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+    _drawImageDescriptorLayout = builder.build(_device, VK_SHADER_STAGE_COMPUTE_BIT);
+  }
+
+  // Allocate a secriptor set for our draw image
+  _drawImageDescriptors = globalDescriptorAllocator.allocate(_device, _drawImageDescriptorLayout);
+
+  VkDescriptorImageInfo imageInfo = {};
+  imageInfo.imageView = _drawImage.imageView;
+  imageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+
+  VkWriteDescriptorSet drawImageWrite{
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .pNext = nullptr,
+
+      .dstSet = _drawImageDescriptors,
+      .dstBinding = 0,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+      .pImageInfo = &imageInfo,
+  };
+
+  vkUpdateDescriptorSets(_device, 1, &drawImageWrite, 0, nullptr);
+
+  // Make sure both the descriptor allocator and the new layout get cleaned
+  _mainDeletionQueue.push_function([&]() {
+    globalDescriptorAllocator.destroy_pool(_device);
+
+    vkDestroyDescriptorSetLayout(_device, _drawImageDescriptorLayout, nullptr);
+  });
+}
+
+void VulkanEngine::init_pipelines() {
+  init_background_pipelines();
+}
+
+void VulkanEngine::init_background_pipelines() {
+  VkPipelineLayoutCreateInfo computeLayoutCI{
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .pNext = nullptr,
+      .setLayoutCount = 1,
+      .pSetLayouts = &_drawImageDescriptorLayout,
+  };
+  VK_CHECK(vkCreatePipelineLayout(_device, &computeLayoutCI, nullptr, &_gradientPipelineLayout));
+
+  VkShaderModule computeDrawShader;
+  // TODO: 14.8.2026 Will fail if not run directly from root of project CHANGE
+  if (!vkutil::load_shader_module("build/shaders/gradient.comp.spv", _device, &computeDrawShader)) {
+    fmt::print("Error when building the compute shader \n");
+  }
+  VkPipelineShaderStageCreateInfo shaderStageCI{
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+      .pNext = nullptr,
+      .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+      .module = computeDrawShader,
+      .pName = "main",
+  };
+
+  VkComputePipelineCreateInfo computePipelineCI{
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .pNext = nullptr,
+      .stage = shaderStageCI,
+      .layout = _gradientPipelineLayout,
+  };
+  VK_CHECK(vkCreateComputePipelines(_device, VK_NULL_HANDLE, 1, &computePipelineCI, nullptr, &_gradientPipeline));
+
+  vkDestroyShaderModule(_device, computeDrawShader, nullptr);
+
+  _mainDeletionQueue.push_function([&]() {
+    vkDestroyPipelineLayout(_device, _gradientPipelineLayout, nullptr);
+    vkDestroyPipeline(_device, _gradientPipeline, nullptr);
+  });
 }

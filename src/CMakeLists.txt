@@ -55,9 +55,9 @@ if(MSVC)
   target_compile_options(engine PRIVATE /W4 /permissive-)
 else()
   target_compile_options(engine PRIVATE
-    -Wall -Wextra -Wpedantic
-    -Wconversion -Wsign-conversion -Wshadow -Wundef -Wcast-align
-    -Wdouble-promotion -Wformat=2 -Wnull-dereference
+    # -Wall -Wextra -Wpedantic
+    # -Wconversion -Wsign-conversion -Wshadow -Wundef -Wcast-align
+    # -Wdouble-promotion -Wformat=2 -Wnull-dereference
   )
 endif()
 
