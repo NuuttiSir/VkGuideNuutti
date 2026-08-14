@@ -5,6 +5,7 @@
 #include <SDL_vulkan.h>
 
 #include <fmt/base.h>
+#include <imgui_internal.h>
 #include <vk_initializers.h>
 #include <vk_pipelines.h>
 #include <vk_types.h>
@@ -14,6 +15,11 @@
 // simplifying the startup code by a considerable amount.
 #include "VkBootstrap.h"
 #include "vk_images.h"
+
+// IMGUI
+#include "imgui.h"
+#include "imgui_impl_sdl2.h"
+#include "imgui_impl_vulkan.h"
 
 #include <chrono>
 #include <thread>
@@ -57,6 +63,8 @@ void VulkanEngine::init() {
   init_descriptors();
 
   init_pipelines();
+
+  init_imgui();
 
   // everything went fine
   _isInitialized = true;
@@ -139,8 +147,14 @@ void VulkanEngine::draw() {
   // execute a copy from the draw image into the swapchain
   vkutil::copy_image_to_image(commandBuffer, _drawImage.image, _swapchainImages[swapchainImageIndex], _drawExtent, _swapchainExtent);
 
-  // set swapchain image layout to Present so we can show it on the screen
-  vkutil::transition_image(commandBuffer, _swapchainImages[swapchainImageIndex], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+  // set swapchain image layout to Attachment Optimal so we can draw it
+  vkutil::transition_image(commandBuffer, _swapchainImages[swapchainImageIndex], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+
+  // Draw imgui into the swapchian image
+  draw_imgui(commandBuffer, _swapchainImageViews[swapchainImageIndex]);
+
+  // set swapchain image layout to Present so we can draw it
+  vkutil::transition_image(commandBuffer, _swapchainImages[swapchainImageIndex], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
 
   // finalize the command buffer (we can no longer add commands, but it can now be executed)
   VK_CHECK(vkEndCommandBuffer(commandBuffer));
@@ -192,10 +206,16 @@ void VulkanEngine::draw_background(VkCommandBuffer commandBuffer) {
   // // Clear image
   // vkCmdClearColorImage(commandBuffer, _drawImage.image, VK_IMAGE_LAYOUT_GENERAL, &clearValue, 1, &clearRange);
 
-  // bind the gradient drawing compute pipeline
-  vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, _gradientPipeline);
+  ComputeEffect &effect = backgroundEffects[currentBackgroundEffect];
+
+  // bind the background compute pipeline
+  vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, effect.pipeline);
+
   // bind the descriptor set containing the draw image for the compute pipeline
   vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, _gradientPipelineLayout, 0, 1, &_drawImageDescriptors, 0, nullptr);
+
+  vkCmdPushConstants(commandBuffer, _gradientPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ComputePushConstants), &effect.data);
+
   // execute the compute pipeline dispatch. We are using 16x16 workgroup size so we need to divide by it
   vkCmdDispatch(commandBuffer, std::ceil(_drawExtent.width / 16.0), std::ceil(_drawExtent.height / 16.0), 1);
 }
@@ -220,6 +240,9 @@ void VulkanEngine::run() {
           stop_rendering = false;
         }
       }
+
+      // Send SDL event to imgui for handling
+      ImGui_ImplSDL2_ProcessEvent(&e);
     }
 
     // do not draw if we are minimized
@@ -229,6 +252,29 @@ void VulkanEngine::run() {
       continue;
     }
 
+    // imgui new frame
+    ImGui_ImplVulkan_NewFrame();
+    ImGui_ImplSDL2_NewFrame();
+    ImGui::NewFrame();
+
+    if (ImGui::Begin("background")) {
+      ComputeEffect &selected = backgroundEffects[currentBackgroundEffect];
+
+      ImGui::Text("Selected effect: %s", selected.name);
+
+      ImGui::SliderInt("Effect Index", &currentBackgroundEffect, 0, backgroundEffects.size() - 1);
+
+      ImGui::InputFloat4("data1", (float *)&selected.data.data1);
+      ImGui::InputFloat4("data2", (float *)&selected.data.data2);
+      ImGui::InputFloat4("data3", (float *)&selected.data.data3);
+      ImGui::InputFloat4("data4", (float *)&selected.data.data4);
+    }
+    ImGui::End();
+
+    // make imgui calculate internal draw structures
+    ImGui::Render();
+
+    // Our draw function
     draw();
   }
 }
@@ -301,7 +347,7 @@ void VulkanEngine::init_vulkan() {
 void VulkanEngine::init_commands() {
   // Create a command pool for commands submitted to the graphics queue.
   // We also eant the pool to allow for resetting of individual command buffers
-  VkCommandPoolCreateInfo commandPoolCI = vkinit::command_pool_create_info(_graphicsQueueFamily);
+  VkCommandPoolCreateInfo commandPoolCI = vkinit::command_pool_create_info(_graphicsQueueFamily, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT);
 
   for (auto i = 0; i < FRAME_OVERLAP; i++) {
     VK_CHECK(vkCreateCommandPool(_device, &commandPoolCI, nullptr, &_frames[i]._commandPool));
@@ -311,6 +357,18 @@ void VulkanEngine::init_commands() {
 
     VK_CHECK(vkAllocateCommandBuffers(_device, &commandBufferAI, &_frames[i]._mainCommandBuffer));
   }
+
+  // IMGUI
+  VK_CHECK(vkCreateCommandPool(_device, &commandPoolCI, nullptr, &_immCommandPool));
+
+  // allocate the command buffer for immediate submits
+  VkCommandBufferAllocateInfo commandBufferCI = vkinit::command_buffer_allocate_info(_immCommandPool, 1);
+
+  VK_CHECK(vkAllocateCommandBuffers(_device, &commandBufferCI, &_immCommandBuffer));
+
+  _mainDeletionQueue.push_function([&]() {
+    vkDestroyCommandPool(_device, _immCommandPool, nullptr);
+  });
 }
 
 void VulkanEngine::init_sync_structures() {
@@ -328,6 +386,9 @@ void VulkanEngine::init_sync_structures() {
     VK_CHECK(vkCreateSemaphore(_device, &semaphoreCI, nullptr, &_frames[i]._swapchainSemaphore));
     VK_CHECK(vkCreateSemaphore(_device, &semaphoreCI, nullptr, &_frames[i]._renderSemaphore));
   }
+
+  VK_CHECK(vkCreateFence(_device, &fenceCI, nullptr, &_immFence));
+  _mainDeletionQueue.push_function([=]() { vkDestroyFence(_device, _immFence, nullptr); });
 }
 
 void VulkanEngine::create_swapchain(uint32_t width, uint32_t height) {
@@ -453,24 +514,40 @@ void VulkanEngine::init_pipelines() {
 }
 
 void VulkanEngine::init_background_pipelines() {
+
+  VkPushConstantRange pushConstants{
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .offset = 0,
+      .size = sizeof(ComputePushConstants),
+  };
+
   VkPipelineLayoutCreateInfo computeLayoutCI{
       .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
       .pNext = nullptr,
       .setLayoutCount = 1,
       .pSetLayouts = &_drawImageDescriptorLayout,
+      .pushConstantRangeCount = 1,
+      .pPushConstantRanges = &pushConstants,
   };
+
   VK_CHECK(vkCreatePipelineLayout(_device, &computeLayoutCI, nullptr, &_gradientPipelineLayout));
 
-  VkShaderModule computeDrawShader;
+  VkShaderModule gradientShader;
   // TODO: 14.8.2026 Will fail if not run directly from root of project CHANGE
-  if (!vkutil::load_shader_module("build/shaders/gradient.comp.spv", _device, &computeDrawShader)) {
+  if (!vkutil::load_shader_module("build/shaders/gradient_color.comp.spv", _device, &gradientShader)) {
     fmt::print("Error when building the compute shader \n");
   }
+
+  VkShaderModule skyShader;
+  if (!vkutil::load_shader_module("build/shaders/sky.comp.spv", _device, &skyShader)) {
+    fmt::print("Error when building the compute shader \n");
+  }
+
   VkPipelineShaderStageCreateInfo shaderStageCI{
       .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
       .pNext = nullptr,
       .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-      .module = computeDrawShader,
+      .module = gradientShader,
       .pName = "main",
   };
 
@@ -480,12 +557,137 @@ void VulkanEngine::init_background_pipelines() {
       .stage = shaderStageCI,
       .layout = _gradientPipelineLayout,
   };
-  VK_CHECK(vkCreateComputePipelines(_device, VK_NULL_HANDLE, 1, &computePipelineCI, nullptr, &_gradientPipeline));
 
-  vkDestroyShaderModule(_device, computeDrawShader, nullptr);
+  ComputeEffect gradient{
+      .name = "gradient",
+      .layout = _gradientPipelineLayout,
+      .data = {},
+  };
 
-  _mainDeletionQueue.push_function([&]() {
+  // Default colors
+  gradient.data.data1 = glm::vec4(1, 0, 0, 1);
+  gradient.data.data2 = glm::vec4(0, 0, 1, 1);
+
+  VK_CHECK(vkCreateComputePipelines(_device, VK_NULL_HANDLE, 1, &computePipelineCI, nullptr, &gradient.pipeline));
+
+  // Change the shader module only to create the sky shader
+  ComputeEffect sky{
+      .name = "sky",
+      .layout = _gradientPipelineLayout,
+      .data = {},
+  };
+  // Default sky params
+  sky.data.data1 = glm::vec4(0.1, 0.2, 0.4, 0.97);
+
+  VK_CHECK(vkCreateComputePipelines(_device, VK_NULL_HANDLE, 1, &computePipelineCI, nullptr, &sky.pipeline));
+
+  // Add the 2 background effects into the array
+  backgroundEffects.push_back(gradient);
+  backgroundEffects.push_back(sky);
+
+  // Destroy structs properly
+  vkDestroyShaderModule(_device, gradientShader, nullptr);
+  vkDestroyShaderModule(_device, skyShader, nullptr);
+  _mainDeletionQueue.push_function([=]() {
     vkDestroyPipelineLayout(_device, _gradientPipelineLayout, nullptr);
-    vkDestroyPipeline(_device, _gradientPipeline, nullptr);
+    vkDestroyPipeline(_device, sky.pipeline, nullptr);
+    vkDestroyPipeline(_device, gradient.pipeline, nullptr);
   });
+}
+
+void VulkanEngine::immediate_submit(std::function<void(VkCommandBuffer cmd)> &&function) {
+  VK_CHECK(vkResetFences(_device, 1, &_immFence));
+  VK_CHECK(vkResetCommandBuffer(_immCommandBuffer, 0));
+
+  VkCommandBuffer immguiCommandBuffer = _immCommandBuffer;
+
+  VkCommandBufferBeginInfo immguiCommandBufferBI = vkinit::command_buffer_begin_info(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+
+  VK_CHECK(vkBeginCommandBuffer(immguiCommandBuffer, &immguiCommandBufferBI));
+
+  function(immguiCommandBuffer);
+
+  VK_CHECK(vkEndCommandBuffer(immguiCommandBuffer));
+
+  VkCommandBufferSubmitInfo immguiCommandBufferSI = vkinit::command_buffer_submit_info(immguiCommandBuffer);
+  VkSubmitInfo2 immguiSI = vkinit::submit_info(&immguiCommandBufferSI, nullptr, nullptr);
+
+  // submit command buffer to the queue and execute it.
+  //  _renderFence will now block until the graphic commands finish execution
+  VK_CHECK(vkQueueSubmit2(_graphicsQueue, 1, &immguiSI, _immFence));
+
+  VK_CHECK(vkWaitForFences(_device, 1, &_immFence, true, 9999999999));
+}
+
+void VulkanEngine::init_imgui() {
+  // 1: create descriptor pool for IMGUI
+  //  the size of the pool is very oversize, but it's copied from imgui demo
+  //  itself.
+  VkDescriptorPoolSize pool_sizes[] = {{VK_DESCRIPTOR_TYPE_SAMPLER, 1000},
+                                       {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1000},
+                                       {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1000},
+                                       {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1000},
+                                       {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1000},
+                                       {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1000},
+                                       {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1000},
+                                       {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1000},
+                                       {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1000},
+                                       {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1000},
+                                       {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1000}};
+
+  VkDescriptorPoolCreateInfo imguiPoolCI{
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+      .maxSets = 1000,
+      .poolSizeCount = (uint32_t)std::size(pool_sizes),
+      .pPoolSizes = pool_sizes,
+  };
+  VkDescriptorPool imguiPool;
+  VK_CHECK(vkCreateDescriptorPool(_device, &imguiPoolCI, nullptr, &imguiPool));
+
+  // 2. Initialize IMGUI library
+  //
+  // This initializes the core structures of imgui
+  ImGui::CreateContext();
+
+  // This initializes imgui for sdl
+  ImGui_ImplSDL2_InitForVulkan(_window);
+
+  // This initializes imgui for vulkan
+  ImGui_ImplVulkan_InitInfo initInfo = {};
+  initInfo.Instance = _instance;
+  initInfo.PhysicalDevice = _chosenGPU;
+  initInfo.Device = _device;
+  initInfo.Queue = _graphicsQueue;
+  initInfo.DescriptorPool = imguiPool;
+  initInfo.MinImageCount = 3;
+  initInfo.ImageCount = 3;
+  initInfo.UseDynamicRendering = true;
+  // Dynamic rendering parameters for imgui to use
+  initInfo.PipelineInfoMain.PipelineRenderingCreateInfo = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+  };
+  initInfo.PipelineInfoMain.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
+  initInfo.PipelineInfoMain.PipelineRenderingCreateInfo.pColorAttachmentFormats = &_swapchainImageFormat;
+
+  initInfo.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+
+  ImGui_ImplVulkan_Init(&initInfo);
+
+  // add the destroy the imgui created structures
+  _mainDeletionQueue.push_function([=]() {
+    ImGui_ImplVulkan_Shutdown();
+    vkDestroyDescriptorPool(_device, imguiPool, nullptr);
+  });
+}
+
+void VulkanEngine::draw_imgui(VkCommandBuffer commandBuffer, VkImageView targetImageView) {
+  VkRenderingAttachmentInfo colorAI = vkinit::attachment_info(targetImageView, nullptr, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+  VkRenderingInfo renderInfo = vkinit::rendering_info(_swapchainExtent, &colorAI, nullptr);
+
+  vkCmdBeginRendering(commandBuffer, &renderInfo);
+
+  ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), commandBuffer);
+
+  vkCmdEndRendering(commandBuffer);
 }

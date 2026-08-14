@@ -6,6 +6,22 @@
 #include <vk_types.h>
 #include <vulkan/vulkan_core.h>
 
+struct ComputePushConstants {
+  glm::vec4 data1;
+  glm::vec4 data2;
+  glm::vec4 data3;
+  glm::vec4 data4;
+};
+
+struct ComputeEffect {
+  const char *name;
+
+  VkPipeline pipeline;
+  VkPipelineLayout layout;
+
+  ComputePushConstants data;
+};
+
 struct DeletionQueue {
   std::deque<std::function<void()>> deletors;
 
@@ -56,6 +72,7 @@ public:
 
   // Draw background loop
   void draw_background(VkCommandBuffer commandBuffer);
+  void draw_imgui(VkCommandBuffer commandBuffer, VkImageView targetImageView);
 
   // run main loop
   void run();
@@ -97,6 +114,16 @@ public:
   VkPipeline _gradientPipeline;
   VkPipelineLayout _gradientPipelineLayout;
 
+  // IMGUI immidiate submit structures
+  VkFence _immFence;
+  VkCommandBuffer _immCommandBuffer;
+  VkCommandPool _immCommandPool;
+
+  std::vector<ComputeEffect> backgroundEffects;
+  int currentBackgroundEffect{0};
+
+  void immediate_submit(std::function<void(VkCommandBuffer commandBuffer)> &&function);
+
 private:
   void init_vulkan();
   void init_swapchain();
@@ -107,4 +134,6 @@ private:
   void init_descriptors();
   void init_pipelines();
   void init_background_pipelines();
+
+  void init_imgui();
 };
