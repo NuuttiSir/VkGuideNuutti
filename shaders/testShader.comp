@@ -1,0 +1,42 @@
+#version 460
+
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(rgba16f, set = 0, binding = 0) uniform image2D image;
+
+layout(push_constant) uniform constants {
+    vec4 color1;
+    vec4 color2;
+    vec4 data3;
+    vec4 data4;
+} PushConstants;
+
+void main() {
+    ivec2 texelCoord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(image);
+
+    if (texelCoord.x < size.x && texelCoord.y < size.y) {
+        // NOTE: checkerboard pattern
+        // // Square size (in pixels) - adjust for different checker sizes
+        // int squareSize = 32;
+        // // Determine which square we're in
+        // int squareX = texelCoord.x / squareSize;
+        // int squareY = texelCoord.y / squareSize;
+        // // XOR to alternate colors in checkerboard pattern
+        // int isEven = (squareX + squareY) % 2;
+        // vec4 color = isEven == 0 ? PushConstants.color1 : PushConstants.color2;
+
+        // NOTE: Circle
+
+        vec2 CircleCenter = PushConstants.data3.xy;
+        float r = PushConstants.data3.z;
+        vec4 CircleColor = PushConstants.color1;
+
+        // calc dst from pixel to circe center
+        float distanceToCircleCenter = length(vec2(texelCoord) - CircleCenter);
+
+        // Draw if inside circle
+        if (distanceToCircleCenter <= r) {
+            imageStore(image, texelCoord, CircleColor);
+        }
+    }
+}
